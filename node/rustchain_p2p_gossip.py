@@ -724,7 +724,8 @@ class GossipLayer:
         if self.attestation_crdt.set(miner_id, attestation, int(ts_ok)):
             # Also update database
             self._save_attestation_to_db(attestation, int(ts_ok))
-            logger.info(f"Merged attestation for {miner_id[:16]}...")
+            node_info = attestation.get("node_peer_id") or "legacy"
+            logger.info(f"Merged attestation for {miner_id[:16]} from node {node_info}...")
 
         return {"status": "ok"}
 
@@ -732,6 +733,13 @@ class GossipLayer:
         """Save attestation to SQLite database"""
         try:
             with sqlite3.connect(self.db_path) as conn:
+                # FIX #2418: Track node binding in database to prevent cross-node replay.
+                # Ensure node_peer_id column exists.
+                try:
+                    conn.execute("ALTER TABLE miner_attest_recent ADD COLUMN node_peer_id TEXT")
+                except Exception:
+                    pass
+
                 # FIX: Prevent P2P-synced attestations from downgrading security-
                 # relevant fields set by the local node's attestation flow.
                 # - fingerprint_passed: MAX() preserves any prior pass (RIP-PoA).
@@ -740,12 +748,13 @@ class GossipLayer:
                 #   high-entropy measurement (anti-double-mining canonical selection).
                 conn.execute("""
                     INSERT INTO miner_attest_recent
-                        (miner, ts_ok, device_family, device_arch, entropy_score)
-                    VALUES (?, ?, ?, ?, ?)
+                        (miner, ts_ok, device_family, device_arch, entropy_score, node_peer_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(miner) DO UPDATE SET
                         ts_ok = excluded.ts_ok,
                         device_family = excluded.device_family,
                         device_arch = excluded.device_arch,
+                        node_peer_id = excluded.node_peer_id,
                         entropy_score = MAX(
                             COALESCE(miner_attest_recent.entropy_score, 0),
                             excluded.entropy_score),
@@ -758,7 +767,8 @@ class GossipLayer:
                     ts_ok,
                     attestation.get("device_family", "unknown"),
                     attestation.get("device_arch", "unknown"),
-                    attestation.get("entropy_score", 0)
+                    attestation.get("entropy_score", 0),
+                    attestation.get("node_peer_id")
                 ))
                 conn.commit()
         except Exception as e:

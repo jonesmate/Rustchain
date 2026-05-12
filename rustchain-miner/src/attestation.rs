@@ -35,7 +35,11 @@ pub struct AttestationReport {
     /// Miner version
     pub miner_version: String,
 
-    /// Ed25519 signature over critical fields (miner, miner_id, nonce, commitment)
+    /// Node peer ID that issued the challenge (prevents cross-node replay)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_peer_id: Option<String>,
+
+    /// Ed25519 signature over critical fields (miner, miner_id, nonce, commitment, node_peer_id)
     /// Binds the report to the miner's keypair, preventing tampering and replay attacks
     pub signature: String,
 
@@ -227,6 +231,11 @@ pub async fn attest_with_key(
         .unwrap_or("")
         .to_string();
 
+    let node_peer_id = challenge
+        .get("node_id")
+        .and_then(|n| n.as_str())
+        .map(|s| s.to_string());
+
     if nonce.is_empty() {
         return Err(crate::error::MinerError::Attestation(
             "No nonce in challenge response".to_string()
@@ -239,15 +248,22 @@ pub async fn attest_with_key(
     let entropy = collect_entropy(48, 25000);
 
     // Step 3: Build commitment
+    // Bind to node_peer_id if provided to prevent cross-node replay attacks
     let entropy_json = serde_json::to_string(&entropy)?;
-    let commitment_string = format!("{}{}{}", nonce, wallet, entropy_json);
+    let commitment_string = format!("{}:{}:{}:{}",
+        nonce,
+        wallet,
+        node_peer_id.as_deref().unwrap_or(""),
+        entropy_json
+    );
     let commitment_hash = Sha256::digest(commitment_string.as_bytes());
     let commitment = hex::encode(commitment_hash);
 
     // Step 4: Sign critical fields using the provided keypair
-    // The signature binds (miner, miner_id, nonce, commitment) to prevent:
+    // The signature binds (miner, miner_id, nonce, commitment, node_peer_id) to prevent:
     // - Wallet address tampering (attacker can't change miner field)
     // - Replay attacks (nonce is unique per attestation)
+    // - Node replay attacks (bound to specific node)
     // - Field modification (any change invalidates signature)
     let verifying_key = signing_key.verifying_key();
     let computed_pubkey_hex = hex::encode(verifying_key.as_bytes());
@@ -260,7 +276,13 @@ pub async fn attest_with_key(
     }
 
     // Sign the critical fields that must be authentic
-    let message = format!("{}|{}|{}|{}", miner_id, wallet, nonce, commitment);
+    let message = format!("{}|{}|{}|{}|{}",
+        miner_id,
+        wallet,
+        nonce,
+        commitment,
+        node_peer_id.as_deref().unwrap_or("")
+    );
     let signature = signing_key.sign(message.as_bytes());
     let signature_hex = hex::encode(signature.to_bytes());
 
@@ -279,6 +301,7 @@ pub async fn attest_with_key(
         signals: NetworkSignals::from(hw_info),
         fingerprint: fingerprint_data,
         miner_version: env!("CARGO_PKG_VERSION").to_string(),
+        node_peer_id,
         signature: signature_hex,
         public_key: public_key_hex.to_string(),
     };
@@ -335,6 +358,11 @@ pub async fn attest(
         .unwrap_or("")
         .to_string();
 
+    let node_peer_id = challenge
+        .get("node_id")
+        .and_then(|n| n.as_str())
+        .map(|s| s.to_string());
+
     if nonce.is_empty() {
         return Err(crate::error::MinerError::Attestation(
             "No nonce in challenge response".to_string()
@@ -347,22 +375,35 @@ pub async fn attest(
     let entropy = collect_entropy(48, 25000);
 
     // Step 3: Build commitment
+    // Bind to node_peer_id if provided to prevent cross-node replay attacks
     let entropy_json = serde_json::to_string(&entropy)?;
-    let commitment_string = format!("{}{}{}", nonce, wallet, entropy_json);
+    let commitment_string = format!("{}:{}:{}:{}",
+        nonce,
+        wallet,
+        node_peer_id.as_deref().unwrap_or(""),
+        entropy_json
+    );
     let commitment_hash = Sha256::digest(commitment_string.as_bytes());
     let commitment = hex::encode(commitment_hash);
 
     // Step 4: Generate Ed25519 keypair and sign critical fields
-    // The signature binds (miner, miner_id, nonce, commitment) to prevent:
+    // The signature binds (miner, miner_id, nonce, commitment, node_peer_id) to prevent:
     // - Wallet address tampering (attacker can't change miner field)
     // - Replay attacks (nonce is unique per attestation)
+    // - Node replay attacks (bound to specific node)
     // - Field modification (any change invalidates signature)
     let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
     let verifying_key = signing_key.verifying_key();
     let public_key_hex = hex::encode(verifying_key.as_bytes());
 
     // Sign the critical fields that must be authentic
-    let message = format!("{}|{}|{}|{}", miner_id, wallet, nonce, commitment);
+    let message = format!("{}|{}|{}|{}|{}",
+        miner_id,
+        wallet,
+        nonce,
+        commitment,
+        node_peer_id.as_deref().unwrap_or("")
+    );
     let signature = signing_key.sign(message.as_bytes());
     let signature_hex = hex::encode(signature.to_bytes());
 
@@ -381,6 +422,7 @@ pub async fn attest(
         signals: NetworkSignals::from(hw_info),
         fingerprint: fingerprint_data,
         miner_version: env!("CARGO_PKG_VERSION").to_string(),
+        node_peer_id,
         signature: signature_hex,
         public_key: public_key_hex,
     };
@@ -421,12 +463,12 @@ mod tests {
     }
 
     /// Helper: sign a message and return (signature_hex, public_key_hex)
-    fn sign_message(miner_id: &str, wallet: &str, nonce: &str, commitment: &str) -> (String, String) {
+    fn sign_message(miner_id: &str, wallet: &str, nonce: &str, commitment: &str, node_peer_id: &str) -> (String, String) {
         let signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
         let verifying_key = signing_key.verifying_key();
         let public_key_hex = hex::encode(verifying_key.as_bytes());
 
-        let message = format!("{}|{}|{}|{}", miner_id, wallet, nonce, commitment);
+        let message = format!("{}|{}|{}|{}|{}", miner_id, wallet, nonce, commitment, node_peer_id);
         let signature = signing_key.sign(message.as_bytes());
         let signature_hex = hex::encode(signature.to_bytes());
 
@@ -469,11 +511,12 @@ mod tests {
         let wallet = "RTC_abc123";
         let nonce = "nonce_456";
         let commitment = "commit_789";
+        let node_id = "node_101";
 
-        let (sig, pub_key) = sign_message(miner_id, wallet, nonce, commitment);
+        let (sig, pub_key) = sign_message(miner_id, wallet, nonce, commitment, node_id);
 
         // Valid signature should verify
-        let message = format!("{}|{}|{}|{}", miner_id, wallet, nonce, commitment);
+        let message = format!("{}|{}|{}|{}|{}", miner_id, wallet, nonce, commitment, node_id);
         assert!(verify_signature(&pub_key, &sig, &message));
     }
 
@@ -484,11 +527,12 @@ mod tests {
         let tampered_wallet = "RTC_attacker_wallet";
         let nonce = "nonce_456";
         let commitment = "commit_789";
+        let node_id = "node_101";
 
-        let (sig, pub_key) = sign_message(miner_id, original_wallet, nonce, commitment);
+        let (sig, pub_key) = sign_message(miner_id, original_wallet, nonce, commitment, node_id);
 
         // Attempt to verify with tampered wallet should fail
-        let tampered_message = format!("{}|{}|{}|{}", miner_id, tampered_wallet, nonce, commitment);
+        let tampered_message = format!("{}|{}|{}|{}|{}", miner_id, tampered_wallet, nonce, commitment, node_id);
         assert!(!verify_signature(&pub_key, &sig, &tampered_message));
     }
 
@@ -499,11 +543,12 @@ mod tests {
         let wallet = "RTC_abc123";
         let nonce = "nonce_456";
         let commitment = "commit_789";
+        let node_id = "node_101";
 
-        let (sig, pub_key) = sign_message(original_miner_id, wallet, nonce, commitment);
+        let (sig, pub_key) = sign_message(original_miner_id, wallet, nonce, commitment, node_id);
 
         // Attempt to verify with tampered miner_id should fail
-        let tampered_message = format!("{}|{}|{}|{}", tampered_miner_id, wallet, nonce, commitment);
+        let tampered_message = format!("{}|{}|{}|{}|{}", tampered_miner_id, wallet, nonce, commitment, node_id);
         assert!(!verify_signature(&pub_key, &sig, &tampered_message));
     }
 
@@ -514,11 +559,12 @@ mod tests {
         let original_nonce = "nonce_456";
         let tampered_nonce = "nonce_attacker";
         let commitment = "commit_789";
+        let node_id = "node_101";
 
-        let (sig, pub_key) = sign_message(miner_id, wallet, original_nonce, commitment);
+        let (sig, pub_key) = sign_message(miner_id, wallet, original_nonce, commitment, node_id);
 
         // Attempt to verify with tampered nonce should fail
-        let tampered_message = format!("{}|{}|{}|{}", miner_id, wallet, tampered_nonce, commitment);
+        let tampered_message = format!("{}|{}|{}|{}|{}", miner_id, wallet, tampered_nonce, commitment, node_id);
         assert!(!verify_signature(&pub_key, &sig, &tampered_message));
     }
 
@@ -529,11 +575,28 @@ mod tests {
         let nonce = "nonce_456";
         let original_commitment = "commit_789";
         let tampered_commitment = "commit_attacker";
+        let node_id = "node_101";
 
-        let (sig, pub_key) = sign_message(miner_id, wallet, nonce, original_commitment);
+        let (sig, pub_key) = sign_message(miner_id, wallet, nonce, original_commitment, node_id);
 
         // Attempt to verify with tampered commitment should fail
-        let tampered_message = format!("{}|{}|{}|{}", miner_id, wallet, nonce, tampered_commitment);
+        let tampered_message = format!("{}|{}|{}|{}|{}", miner_id, wallet, nonce, tampered_commitment, node_id);
+        assert!(!verify_signature(&pub_key, &sig, &tampered_message));
+    }
+
+    #[test]
+    fn test_tampered_node_id_rejected() {
+        let miner_id = "miner_123";
+        let wallet = "RTC_abc123";
+        let nonce = "nonce_456";
+        let commitment = "commit_789";
+        let original_node_id = "node_101";
+        let tampered_node_id = "node_attacker";
+
+        let (sig, pub_key) = sign_message(miner_id, wallet, nonce, commitment, original_node_id);
+
+        // Attempt to verify with tampered node_id should fail
+        let tampered_message = format!("{}|{}|{}|{}|{}", miner_id, wallet, nonce, commitment, tampered_node_id);
         assert!(!verify_signature(&pub_key, &sig, &tampered_message));
     }
 
@@ -544,12 +607,13 @@ mod tests {
         let original_nonce = "nonce_original";
         let replay_nonce = "nonce_replay";
         let commitment = "commit_789";
+        let node_id = "node_101";
 
         // Sign with original nonce
-        let (sig, pub_key) = sign_message(miner_id, wallet, original_nonce, commitment);
+        let (sig, pub_key) = sign_message(miner_id, wallet, original_nonce, commitment, node_id);
 
         // Replay with different nonce should fail
-        let replay_message = format!("{}|{}|{}|{}", miner_id, wallet, replay_nonce, commitment);
+        let replay_message = format!("{}|{}|{}|{}|{}", miner_id, wallet, replay_nonce, commitment, node_id);
         assert!(!verify_signature(&pub_key, &sig, &replay_message));
     }
 
@@ -559,14 +623,15 @@ mod tests {
         let wallet = "RTC_abc123";
         let nonce = "nonce_456";
         let commitment = "commit_789";
+        let node_id = "node_101";
 
-        let (sig, _) = sign_message(miner_id, wallet, nonce, commitment);
+        let (sig, _) = sign_message(miner_id, wallet, nonce, commitment, node_id);
 
         // Try to verify with a different keypair's public key
         let other_signing_key = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
         let other_public_key_hex = hex::encode(other_signing_key.verifying_key().as_bytes());
 
-        let message = format!("{}|{}|{}|{}", miner_id, wallet, nonce, commitment);
+        let message = format!("{}|{}|{}|{}|{}", miner_id, wallet, nonce, commitment, node_id);
         assert!(!verify_signature(&other_public_key_hex, &sig, &message));
     }
 

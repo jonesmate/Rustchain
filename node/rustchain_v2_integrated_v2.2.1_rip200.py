@@ -2186,7 +2186,7 @@ def _projected_multiplier_growth(current_mult: float, device_arch: str) -> dict:
     }
 
 
-def record_attestation_success(miner: str, device: dict, fingerprint_passed: bool = False, source_ip: str = None, signals: dict = None, fingerprint: dict = None, signing_pubkey: str = None, entropy_score: float = 0.0):
+def record_attestation_success(miner: str, device: dict, fingerprint_passed: bool = False, source_ip: str = None, signals: dict = None, fingerprint: dict = None, signing_pubkey: str = None, entropy_score: float = 0.0, node_peer_id: str = None):
     now = int(time.time())
     # Miner-name platform hints — helps detect Apple Silicon / POWER8 when client doesn't send rich device info
     _device = dict(device or {})
@@ -2202,7 +2202,9 @@ def record_attestation_success(miner: str, device: dict, fingerprint_passed: boo
         for col_stmt in [
             "ALTER TABLE miner_attest_recent ADD COLUMN signing_pubkey TEXT",
             "ALTER TABLE miner_attest_recent ADD COLUMN fingerprint_checks_json TEXT",
+            "ALTER TABLE miner_attest_recent ADD COLUMN node_peer_id TEXT",
             "ALTER TABLE miner_attest_history ADD COLUMN fingerprint_checks_json TEXT",
+            "ALTER TABLE miner_attest_history ADD COLUMN node_peer_id TEXT",
         ]:
             try:
                 conn.execute(col_stmt)
@@ -2225,8 +2227,8 @@ def record_attestation_success(miner: str, device: dict, fingerprint_passed: boo
         # should not downgrade it. We still update ts_ok to keep the attestation fresh.
         new_fp = 1 if fingerprint_passed else 0
         conn.execute("""
-            INSERT INTO miner_attest_recent (miner, ts_ok, device_family, device_arch, entropy_score, fingerprint_passed, source_ip, signing_pubkey, fingerprint_checks_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO miner_attest_recent (miner, ts_ok, device_family, device_arch, entropy_score, fingerprint_passed, source_ip, signing_pubkey, fingerprint_checks_json, node_peer_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(miner) DO UPDATE SET
                 ts_ok = excluded.ts_ok,
                 device_family = excluded.device_family,
@@ -2234,14 +2236,15 @@ def record_attestation_success(miner: str, device: dict, fingerprint_passed: boo
                 source_ip = excluded.source_ip,
                 fingerprint_passed = MAX(miner_attest_recent.fingerprint_passed, excluded.fingerprint_passed),
                 signing_pubkey = excluded.signing_pubkey,
-                fingerprint_checks_json = excluded.fingerprint_checks_json
-        """, (miner, now, verified_device["device_family"], verified_device["device_arch"], entropy_score, new_fp, source_ip, signing_pubkey, fingerprint_checks_json))
+                fingerprint_checks_json = excluded.fingerprint_checks_json,
+                node_peer_id = excluded.node_peer_id
+        """, (miner, now, verified_device["device_family"], verified_device["device_arch"], entropy_score, new_fp, source_ip, signing_pubkey, fingerprint_checks_json, node_peer_id))
         _ = append_fingerprint_snapshot(conn, miner, fingerprint if isinstance(fingerprint, dict) else {}, now)
         # C3 fix: Record attestation history for first_attest tracking
         conn.execute("""
-            INSERT INTO miner_attest_history (miner, ts_ok, device_family, device_arch, entropy_score, fingerprint_passed, fingerprint_checks_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-        """, (miner, now, verified_device["device_family"], verified_device["device_arch"], entropy_score, new_fp, fingerprint_checks_json))
+            INSERT INTO miner_attest_history (miner, ts_ok, device_family, device_arch, entropy_score, fingerprint_passed, fingerprint_checks_json, node_peer_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (miner, now, verified_device["device_family"], verified_device["device_arch"], entropy_score, new_fp, fingerprint_checks_json, node_peer_id))
         conn.commit()
 
         # RIP-201: Record fleet immune system signals
@@ -3137,11 +3140,19 @@ def get_challenge():
     nonce = secrets.token_hex(32)
     expires = int(time.time()) + 300  # 5 minutes
 
+    # Determine node_id for binding
+    node_id = os.environ.get("RC_NODE_ID")
+    if not node_id:
+        import socket
+        hostname = socket.gethostname()
+        node_id = f"node_{hashlib.sha256(hostname.encode()).hexdigest()[:8]}"
+
     with sqlite3.connect(DB_PATH) as c:
         c.execute("INSERT INTO nonces (nonce, expires_at) VALUES (?, ?)", (nonce, expires))
 
     return jsonify({
         "nonce": nonce,
+        "node_id": node_id,
         "expires_at": expires,
         "server_time": int(time.time())
     })
@@ -3263,7 +3274,7 @@ def _submit_attestation_impl():
     device = _normalize_attestation_device(data.get('device'))
 
     # SECURITY: Verify Ed25519 signature on attestation report if present.
-    # The rustchain-miner signs (miner_id|wallet|nonce|commitment) and includes
+    # The rustchain-miner signs (miner_id|wallet|nonce|commitment|node_peer_id) and includes
     # signature + public_key at the top level.  If both fields are present we
     # MUST verify — this prevents an MITM from changing the miner (wallet) field
     # in transit and claiming another miner's hardware rewards (wallet hijack).
@@ -3271,9 +3282,30 @@ def _submit_attestation_impl():
     pubkey_hex = (data.get('public_key') or '').strip().lower()
     miner_id_raw = _attest_text(data.get('miner_id')) or miner
     commitment = report.get('commitment') or ''
+    node_peer_id = _attest_text(data.get('node_peer_id')) or ''
+
+    # SECURITY: Verify that this attestation was generated for THIS node.
+    # This prevents cross-node attestation replay attacks (#2418).
+    current_node_id = os.environ.get("RC_NODE_ID")
+    if not current_node_id:
+        import socket
+        hostname = socket.gethostname()
+        current_node_id = f"node_{hashlib.sha256(hostname.encode()).hexdigest()[:8]}"
+
+    if node_peer_id and node_peer_id != current_node_id:
+        print(f"[ATTEST/REPLAY] REJECTED: attestation was for node {node_peer_id}, not {current_node_id}")
+        return jsonify({
+            "ok": False,
+            "error": "node_mismatch",
+            "message": f"Attestation was generated for a different node (expected {current_node_id})",
+            "code": "NODE_MISMATCH",
+        }), 403
+
     if sig_hex and pubkey_hex:
         if HAVE_NACL:
-            sign_message = '{}|{}|{}|{}'.format(miner_id_raw, miner, nonce, commitment)
+            # Inclusion of node_peer_id in the signed message ensures the binding
+            # cannot be tampered with by an attacker.
+            sign_message = '{}|{}|{}|{}|{}'.format(miner_id_raw, miner, nonce, commitment, node_peer_id)
             if not verify_rtc_signature(pubkey_hex, sign_message.encode('utf-8'), sig_hex):
                 print(f"[ATTEST/SIG] INVALID SIGNATURE: miner={miner[:20]}... pubkey={pubkey_hex[:16]}...")
                 return jsonify({
@@ -3556,7 +3588,7 @@ def _submit_attestation_impl():
         except Exception:
             pass
 
-    record_attestation_success(miner, device, fingerprint_passed, client_ip, signals=signals, fingerprint=fingerprint, signing_pubkey=pubkey_hex or None, entropy_score=entropy_score)
+    record_attestation_success(miner, device, fingerprint_passed, client_ip, signals=signals, fingerprint=fingerprint, signing_pubkey=pubkey_hex or None, entropy_score=entropy_score, node_peer_id=node_peer_id)
 
     temporal_review = {"score": 1.0, "review_flag": False, "reason": "insufficient_history", "flags": [], "check_scores": {}}
     try:
